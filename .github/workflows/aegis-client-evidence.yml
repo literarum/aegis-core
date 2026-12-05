@@ -1,0 +1,54 @@
+name: AEGIS client evidence qualification
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'aegis-client-evidence/**'
+      - '.github/workflows/aegis-client-evidence.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version: '1.26.11'
+          cache: false
+      - name: Test the isolated client-evidence module
+        working-directory: aegis-client-evidence
+        env:
+          GOPROXY: 'off'
+          GONOPROXY: 'none'
+          GOSUMDB: 'off'
+          GOTOOLCHAIN: local
+          GOWORK: 'off'
+        run: |
+          set -euo pipefail
+          go vet ./...
+          go test -race -count=1 -cover ./...
+      - name: Emit result
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          report = {
+              "schema": 1, "suite": "aegis-client-evidence", "result": "pass",
+              "repository": os.environ["GITHUB_REPOSITORY"],
+              "commit": os.environ["GITHUB_SHA"],
+              "run_id": int(os.environ["GITHUB_RUN_ID"]),
+              "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"]),
+          }
+          Path("report.json").write_text(json.dumps(report, sort_keys=True)+"\n", encoding="utf-8")
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: report.json
+          if-no-files-found: error
+          retention-days: 3
