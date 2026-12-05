@@ -1,0 +1,56 @@
+name: AEGIS AmneziaWG 3.1 isolated qualification
+on:
+  push:
+    branches: [main]
+    paths: ['aegis/admin/awg_lab.py', '.github/workflows/public-aegis-awg.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Build exact upstream sources without installing packages on VPS
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          git clone --depth 1 --branch v3.1.20261116 https://github.com/amnezia-vpn/amneziawg-go.git "$RUNNER_TEMP/awg-go"
+          git clone --depth 1 --branch v3.1.20260812 https://github.com/amnezia-vpn/amneziawg-tools.git "$RUNNER_TEMP/awg-tools"
+          test "$(git -C "$RUNNER_TEMP/awg-go" rev-parse HEAD)" = 08fe3d33bbb116be09a6183d02609311b8b0c9e8
+          test "$(git -C "$RUNNER_TEMP/awg-tools" rev-parse HEAD)" = ee0f0a9aa34ff0a0da4b3433b9512781cfe02843
+          (cd "$RUNNER_TEMP/awg-go"; GOTOOLCHAIN=go1.25.0 go mod verify; GOTOOLCHAIN=go1.25.0 CGO_ENABLED=0 go build -mod=readonly -trimpath -o "$RUNNER_TEMP/amneziawg-go" .)
+          make -C "$RUNNER_TEMP/awg-tools/src" -j2 wg
+          sha256sum "$RUNNER_TEMP/amneziawg-go" "$RUNNER_TEMP/awg-tools/src/wg"
+      - name: Isolated userspace tunnel, real payload and peer revocation
+        shell: bash
+        run: |
+          set -euo pipefail
+          D=$(sudo mktemp -d /opt/aegis-awg-lab.XXXXXXXX)
+          trap 'sudo rm -rf -- "$D"' EXIT
+          sudo install -m 700 "$RUNNER_TEMP/amneziawg-go" "$D/amneziawg-go"
+          sudo install -m 700 "$RUNNER_TEMP/awg-tools/src/wg" "$D/awg"
+          sudo install -m 600 aegis/admin/awg_lab.py "$D/awg_lab.py"
+          HOST_NET=$(readlink /proc/self/ns/net)
+          HOST_MNT=$(readlink /proc/self/ns/mnt)
+          sudo timeout --kill-after=5 120 unshare --mount --net --fork --pid --mount-proc /usr/bin/python3 -B "$D/awg_lab.py" --go "$D/amneziawg-go" --awg "$D/awg" --host-netns "$HOST_NET" --host-mntns "$HOST_MNT" --disposable-ci
+      - name: Emit result
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          report = {"schema": 1, "suite": "aegis-awg", "result": "pass",
+                    "repository": os.environ["GITHUB_REPOSITORY"], "commit": os.environ["GITHUB_SHA"],
+                    "run_id": int(os.environ["GITHUB_RUN_ID"]), "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"])}
+          Path("report.json").write_text(json.dumps(report, sort_keys=True)+"\n", encoding="utf-8")
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: report.json
+          if-no-files-found: error
+          retention-days: 3

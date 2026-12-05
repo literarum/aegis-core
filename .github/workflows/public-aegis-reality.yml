@@ -1,0 +1,54 @@
+name: AEGIS REALITY isolated qualification
+on:
+  push:
+    branches: [main]
+    paths: ['aegis/admin/hysteria_lab.py', 'aegis/admin/reality_lab.py', '.github/workflows/public-aegis-reality.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Verify release and run isolated VLESS REALITY Vision test
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          D=$(sudo mktemp -d /opt/aegis-reality-lab.XXXXXXXX)
+          trap 'sudo rm -rf -- "$D"' EXIT
+          curl --proto '=https' --proto-redir '=https' -fLsS --max-time 60 --max-filesize 20000000 https://github.com/XTLS/Xray-core/releases/download/v26.10.31/Xray-linux-64.zip -o "$RUNNER_TEMP/xray-release.zip"
+          printf '%s  %s\n' e4bd9119f50ae7c41658b1abd0679ae06f98bd864a2907ff33f2f2cf7081b214 "$RUNNER_TEMP/xray-release.zip" | sha256sum -c -
+          python3 - "$RUNNER_TEMP/xray-release.zip" "$RUNNER_TEMP/xray" <<'PY'
+          import sys,zipfile,hashlib
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              info=z.getinfo("xray")
+              assert info.file_size<=50*1024*1024
+              b=z.read(info)
+              assert hashlib.sha256(b).hexdigest()=="cc4b84d3069569f297a61f04b914f2bb37e9d202fd7b84cb50def1fc30fd40e1"
+          with open(sys.argv[2],"xb") as f:f.write(b)
+          PY
+          sudo install -m 700 "$RUNNER_TEMP/xray" "$D/xray"
+          sudo install -m 600 aegis/admin/hysteria_lab.py aegis/admin/reality_lab.py "$D/"
+          HOST=$(readlink /proc/self/ns/net)
+          sudo systemd-run --quiet --wait --pipe --collect --unit=aegis-reality-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT} --property=Type=exec --property=RuntimeMaxSec=100 --property=MemoryMax=160M --property=TasksMax=32 --property=CPUQuota=35% --property=NoNewPrivileges=yes --property=PrivateNetwork=yes --property=PrivateTmp=yes --property=PrivateDevices=yes --property=ProtectSystem=strict --property=ReadWritePaths="$D" --property=ProtectHome=yes --property=CapabilityBoundingSet= --property='RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK' -- /usr/bin/python3 -B "$D/reality_lab.py" --binary "$D/xray" --host-netns "$HOST"
+      - name: Emit result
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          report = {"schema": 1, "suite": "aegis-reality", "result": "pass",
+                    "repository": os.environ["GITHUB_REPOSITORY"], "commit": os.environ["GITHUB_SHA"],
+                    "run_id": int(os.environ["GITHUB_RUN_ID"]), "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"])}
+          Path("report.json").write_text(json.dumps(report, sort_keys=True)+"\n", encoding="utf-8")
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: report.json
+          if-no-files-found: error
+          retention-days: 3

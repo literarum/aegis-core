@@ -24,7 +24,7 @@ type SLOReport struct{
 func validObs(v Observation)bool{return v<=Unavailable}
 func SummarizeSLO(from,to time.Time,intervals []Interval)(SLOReport,error){
  var out SLOReport
- if !to.After(from)||to.Sub(from)>366*24*time.Hour{return out,errors.New("invalid observation window")}
+ if from.IsZero()||to.IsZero()||!to.After(from)||to.Sub(from)>366*24*time.Hour{return out,errors.New("invalid observation window")}
  if len(intervals)>1000000{return out,errors.New("too many samples")}
  out.ObservedWindow=to.Sub(from)
  rows:=append([]Interval(nil),intervals...);sort.Slice(rows,func(i,j int)bool{return rows[i].From.Before(rows[j].From)})

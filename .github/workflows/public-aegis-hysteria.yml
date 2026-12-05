@@ -1,0 +1,47 @@
+name: AEGIS Hysteria 2 isolated qualification
+on:
+  push:
+    branches: [main]
+    paths: ['aegis/admin/hysteria_lab.py', '.github/workflows/public-aegis-hysteria.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  qualify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Verify pinned upstream release and run loopback-only test
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          D=$(sudo mktemp -d /opt/aegis-hy2-lab.XXXXXXXX)
+          trap 'sudo rm -rf -- "$D"' EXIT
+          curl --proto '=https' --proto-redir '=https' -fLsS --max-time 60 --max-filesize 30000000 https://github.com/HyNetworks/hysteria/releases/download/app/v2.14.0/hysteria-linux-amd64 -o "$RUNNER_TEMP/hysteria"
+          curl --proto '=https' --proto-redir '=https' -fLsS --max-time 20 --max-filesize 4096 https://github.com/HyNetworks/hysteria/releases/download/app/v2.14.0/hashes.txt -o "$RUNNER_TEMP/hy2-hashes.txt"
+          printf '%s  %s\n' fc25edff9948708cb00a4ff01f3bccde677660aca050133bb1ad46c6860362d2 "$RUNNER_TEMP/hysteria" ab844879a3323b948c2fcd338c4d06a888255e44963b985ac98cd4b32e8a5627 "$RUNNER_TEMP/hy2-hashes.txt" | sha256sum -c -
+          grep -Fx 'fc25edff9948708cb00a4ff01f3bccde677660aca050133bb1ad46c6860362d2  build/hysteria-linux-amd64' "$RUNNER_TEMP/hy2-hashes.txt"
+          sudo install -m 700 "$RUNNER_TEMP/hysteria" "$D/hysteria"
+          sudo install -m 600 aegis/admin/hysteria_lab.py "$D/hysteria_lab.py"
+          HOST=$(readlink /proc/self/ns/net)
+          sudo systemd-run --quiet --wait --pipe --collect --unit=aegis-hy2-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT} --property=Type=exec --property=RuntimeMaxSec=100 --property=MemoryMax=160M --property=TasksMax=32 --property=CPUQuota=35% --property=NoNewPrivileges=yes --property=PrivateNetwork=yes --property=PrivateTmp=yes --property=PrivateDevices=yes --property=ProtectSystem=strict --property=ReadWritePaths="$D" --property=ProtectHome=yes --property=CapabilityBoundingSet= --property='RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK' -- /usr/bin/python3 -B "$D/hysteria_lab.py" --binary "$D/hysteria" --host-netns "$HOST"
+      - name: Emit result
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          report = {"schema": 1, "suite": "aegis-hysteria", "result": "pass",
+                    "repository": os.environ["GITHUB_REPOSITORY"], "commit": os.environ["GITHUB_SHA"],
+                    "run_id": int(os.environ["GITHUB_RUN_ID"]), "attempt": int(os.environ["GITHUB_RUN_ATTEMPT"])}
+          Path("report.json").write_text(json.dumps(report, sort_keys=True)+"\n", encoding="utf-8")
+          PY
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: report.json
+          if-no-files-found: error
+          retention-days: 3
