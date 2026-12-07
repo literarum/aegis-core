@@ -1,0 +1,108 @@
+name: Upstream ProjectClash Apple baseline
+on:
+  workflow_dispatch:
+permissions: {}
+jobs:
+  baseline:
+    if: github.repository == 'literarum/aegis-core' && github.ref == 'refs/heads/main'
+    runs-on: xcode-27
+    timeout-minutes: 100
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
+      GOTOOLCHAIN: local
+      HOMEBREW_NO_AUTO_UPDATE: '1'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Set up pinned Go
+        uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version: '1.26.11'
+          cache: false
+      - name: Set up pinned Python
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.13.17'
+      - name: Collect build environment and fetch verified public revision
+        id: prepare
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          test "$(go env GOVERSION)" = go1.26.11
+          work="$(mktemp -d "$RUNNER_TEMP/projectclash.XXXXXX")"
+          echo "work=$work" >> "$GITHUB_OUTPUT"
+          {
+            printf '### Upstream compilation only\n\n'
+            printf 'Not integrated with AEGIS; no signing, runtime or device qualification.\n\n'
+            printf '```text\n'
+            printf 'Runner image: %s\n' "${ImageVersion:-unknown}"
+            xcodebuild -version
+            test "$(xcodebuild -version | head -n 1)" = 'Xcode 27.2'
+            for sdk in iphoneos iphonesimulator macosx appletvos appletvsimulator; do
+              printf '%s: ' "$sdk"
+              xcrun --sdk "$sdk" --show-sdk-version
+            done
+            go version
+            python --version
+            df -h "$RUNNER_TEMP"
+            printf '```\n'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          brew install xcodegen
+          python -m venv "$work/venv"
+          "$work/venv/bin/python" -m pip install --only-binary=:all: 'PyYAML==6.0.3'
+          "$work/venv/bin/python" -c 'import yaml; assert yaml.__version__ == "6.0.3"'
+          git init "$work/src"
+          git -C "$work/src" fetch --no-tags --depth=1 https://github.com/ProjectClash/Clash-Client.git d620e200ae8135030fef6788103ada89f2e8512d
+          git -C "$work/src" checkout --detach FETCH_HEAD
+          test "$(git -C "$work/src" rev-parse HEAD)" = d620e200ae8135030fef6788103ada89f2e8512d
+          test "$(git -C "$work/src" hash-object Dependencies.lock.json)" = 3ffa2491f1b916dd590e7c3d859e21c1e5edda52
+          {
+            printf '\nPublic source: `%s`\n\n' "$(git -C "$work/src" rev-parse HEAD)"
+            printf 'Dependency lock Git blob: `%s`\n\n' "$(git -C "$work/src" hash-object Dependencies.lock.json)"
+            xcodegen --version
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Build pinned public SDK and generate project
+        id: sdk
+        env:
+          BUILD_DIR: ${{ steps.prepare.outputs.work }}
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/src"
+          "$BUILD_DIR/venv/bin/python" scripts/bootstrap.py
+          "$BUILD_DIR/venv/bin/python" scripts/configure.py --bundle-base org.example.projectclashbaseline --team ''
+          test "$(git hash-object Dependencies.lock.json)" = 3ffa2491f1b916dd590e7c3d859e21c1e5edda52
+          test -d apple/ClashClient/ClashClient.xcodeproj
+      - name: Build ClashiOS and ClashmacOS without signing
+        id: schemes
+        env:
+          BUILD_DIR: ${{ steps.prepare.outputs.work }}
+        run: |
+          set -euo pipefail
+          cd "$BUILD_DIR/src"
+          rc=0
+          printf '\n| Unsigned Release scheme | Outcome |\n| --- | --- |\n' >> "$GITHUB_STEP_SUMMARY"
+          for scheme in ClashiOS ClashmacOS; do
+            destination='generic/platform=macOS'
+            if [[ "$scheme" == ClashiOS ]]; then destination='generic/platform=iOS Simulator'; fi
+            if xcodebuild -project apple/ClashClient/ClashClient.xcodeproj -scheme "$scheme" \
+              -configuration Release -destination "$destination" -derivedDataPath "$BUILD_DIR/derived-$scheme" \
+              CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY= build \
+              > "$BUILD_DIR/$scheme.log" 2>&1; then
+              printf '| %s | Passed |\n' "$scheme" | tee -a "$GITHUB_STEP_SUMMARY"
+            else
+              printf '| %s | Failed |\n' "$scheme" | tee -a "$GITHUB_STEP_SUMMARY"
+              tail -n 100 "$BUILD_DIR/$scheme.log"
+              rc=1
+            fi
+          done
+          exit "$rc"
+      - name: Record stage outcomes
+        if: always()
+        env:
+          PREPARE: ${{ steps.prepare.outcome }}
+          SDK: ${{ steps.sdk.outcome }}
+          SCHEMES: ${{ steps.schemes.outcome }}
+        run: |
+          printf '\nPreparation: %s; public SDK and project: %s; unsigned Xcode builds: %s.\n' \
+            "$PREPARE" "$SDK" "$SCHEMES" >> "$GITHUB_STEP_SUMMARY"
